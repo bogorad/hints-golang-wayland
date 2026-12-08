@@ -100,7 +100,7 @@ func runHints(cfg config.Config) int {
 		c := hints.Center(origin, hints.Rect{X: e.Ext.X, Y: e.Ext.Y, W: e.Ext.W, H: e.Ext.H}, offset)
 		c.X += ar.Offset.X
 		c.Y += ar.Offset.Y
-		hs[i] = overlay.Hint{Label: labels[i], X: c.X, Y: c.Y}
+		hs[i] = overlay.Hint{Label: labels[i], X: c.X, Y: c.Y, Left: c.X - e.Ext.W/2}
 	}
 	writeDump(labels, elems, hs)
 

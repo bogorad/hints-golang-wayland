@@ -39,7 +39,8 @@ const (
 // Hint is one element: its label and its global logical centre.
 type Hint struct {
 	Label string
-	X, Y  int32
+	X, Y  int32 // click point: the element centre, global logical
+	Left  int32 // element left edge, global logical: where the label is drawn
 }
 
 // Options controls the overlay appearance and accepted key alphabet.
@@ -478,10 +479,16 @@ func (a *app) draw(idxs []int) {
 			pfx = strings.ToUpper(pfx)
 		}
 		width := font.MeasureString(a.face, text).Ceil()
+		// Draw the label at the element's left edge, vertically centred, so it
+		// does not hide the element's text. If the element is narrower than
+		// the label, centre the label on the element instead.
+		x0 := int(hint.Left-a.target.x) + 2
+		if elemW := 2 * (cx - int(hint.Left-a.target.x)); elemW < width+4 {
+			x0 = cx - width/2
+		}
 		top := cy - a.ascent/2
-		box := image.Rect(cx-width/2-2, top-2, cx+width/2+3, top+a.ascent+3)
+		box := image.Rect(x0-2, top-2, x0+width+3, top+a.ascent+3)
 		draw.Draw(img, box, bg, image.Point{}, draw.Over)
-		x0 := cx - width/2
 		d.Dot = fixed.P(x0, cy+a.ascent/2)
 		if pfx != "" && strings.HasPrefix(text, pfx) {
 			d.Src = typed
