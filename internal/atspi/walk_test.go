@@ -96,3 +96,17 @@ func TestFilterMinSize(t *testing.T) {
 		t.Fatalf("min 0 kept %d, want 3", len(got))
 	}
 }
+
+func TestNeedsAction(t *testing.T) {
+	none := Rules{}
+	if !needsAction(61, none) || !needsAction(32, none) || !needsAction(56, none) {
+		t.Fatal("text, list item, table cell must need an action")
+	}
+	if needsAction(88, none) || needsAction(43, none) {
+		t.Fatal("link and push button must not need an action")
+	}
+	show := Rules{ShowRoles: map[uint32]bool{32: true}}
+	if needsAction(32, show) {
+		t.Fatal("show_roles must bypass the action check")
+	}
+}

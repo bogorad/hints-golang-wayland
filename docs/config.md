@@ -45,6 +45,15 @@ Role names are lowercase AT-SPI names with spaces (`push button`, `list item`,
 `scroll pane`, `text`, `toggle button`); an unknown name fails validation with
 the field path.
 
+Default filter for text-like roles: `label`, `list item`, `table cell`,
+`table column header`, `table row header`, `table row`, `text`, `paragraph`,
+`caption`, `heading`, `block quote`, `article`, `static`, `description term`,
+`description value`, `mark`, `content deletion`, and `content insertion` get a
+hint only if the element reports at least one AT-SPI action. Web engines mark
+plain text as showing and enabled, so without this rule every text run and
+table cell gets a label. `link` is not in this set. To label one of these roles
+in an app anyway, name it in that app's `show_roles`.
+
 Exit codes: 0 clicked, 1 cancelled, 2 error (including usage/config errors).
 Help (`-h`, `--help`) goes to stdout, exit 0. Completion: `completion bash`,
 `completion zsh`, `completion fish` (Carapace). See `docs/config.example.json`.

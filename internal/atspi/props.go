@@ -44,3 +44,17 @@ func (c *Conn) ToolkitVersion(ctx context.Context, r Ref) (string, error) {
 	}
 	return s, nil
 }
+
+// NActions reads org.a11y.atspi.Action.NActions. An element without the
+// Action interface (the call fails) counts as zero actions.
+func (c *Conn) NActions(ctx context.Context, r Ref) int32 {
+	v, err := c.getProp(ctx, r, IfaceAction, "NActions")
+	if err != nil {
+		return 0
+	}
+	n, ok := v.Value().(int32)
+	if !ok {
+		return 0
+	}
+	return n
+}

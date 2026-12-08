@@ -92,6 +92,13 @@ func keep(showing bool, states []uint32, role uint32, rules Rules) bool {
 	return !roleExcluded(role) && HasState(states, StateSensitive)
 }
 
+// needsAction reports whether a kept element must also report an action to
+// become a hint: text-like roles do, unless a per-app show_roles rule names
+// the role explicitly.
+func needsAction(role uint32, rules Rules) bool {
+	return TextLikeRoles[role] && !rules.ShowRoles[role]
+}
+
 // filterMinSize drops elements smaller than min on either side.
 func filterMinSize(in []Element, min int32) []Element {
 	if min <= 0 {
@@ -212,7 +219,13 @@ func Walk(parent context.Context, conn *Conn, frame Ref, winW, winH int32, deadl
 					}
 				}
 				cx, cy := childOffset(offX, offY, host, ch.Name != ref.Name)
-				if keep(showing, states, role, rules) {
+				kept := keep(showing, states, role, rules)
+				if kept && needsAction(role, rules) {
+					lim.acquire()
+					kept = ccn.NActions(ctx, ch) > 0
+					lim.release()
+				}
+				if kept {
 					mu.Lock()
 					survivors = append(survivors, Element{
 						Ref: ch, Role: role, States: states,
