@@ -3,6 +3,8 @@ package atspi
 import (
 	"context"
 	"errors"
+	"strings"
+	"time"
 )
 
 // Sentinel selection errors so the caller can craft a specific message.
@@ -37,34 +39,83 @@ func Discover(ctx context.Context, conn *Conn) ([]App, error) {
 	}
 	out := make([]App, 0, len(desk))
 	for _, a := range desk {
-		info := App{Ref: a}
+		info := appInfo(ctx, conn, a)
 		if pid, err := conn.PID(ctx, a.Name); err == nil {
 			info.PID = pid
-		}
-		if t, err := conn.ToolkitName(ctx, a); err == nil {
-			info.Toolkit = t
-		}
-		if v, err := conn.ToolkitVersion(ctx, a); err == nil {
-			info.Version = v
-		}
-		if children, err := conn.Children(ctx, a); err == nil {
-			for _, ch := range children {
-				f := Frame{Ref: ch}
-				if n, err := conn.Name(ctx, ch); err == nil {
-					f.Name = n
-				}
-				if ext, err := conn.GetExtents(ctx, ch, CoordWindow); err == nil {
-					f.Ext = ext
-				}
-				if st, err := conn.State(ctx, ch); err == nil {
-					f.Active = HasState(st, StateActive)
-				}
-				info.Frames = append(info.Frames, f)
-			}
 		}
 		out = append(out, info)
 	}
 	return out, nil
+}
+
+// AppRootTimeout bounds each call to a candidate app root in DiscoverPID. It
+// is longer than PerCallTimeout: a busy app (md-preview right after start)
+// can need about a second to answer.
+const AppRootTimeout = time.Second
+
+// DiscoverPID finds the applications of one process. It does not trust the
+// registry's app list alone: after a registry restart, Qt apps do not
+// re-register, and the registry hides apps that answered slowly once (both
+// verified live on Sway, 2026-12-08). So it lists every connection on the
+// accessibility bus, keeps those owned by pid, and reads each app root
+// directly. Registry entries for pid are added too. One app per bus name.
+func DiscoverPID(ctx context.Context, conn *Conn, pid uint32) ([]App, error) {
+	names := map[string]bool{}
+	if all, err := conn.ListNames(ctx); err == nil {
+		for _, n := range all {
+			if strings.HasPrefix(n, ":") {
+				names[n] = true
+			}
+		}
+	}
+	if desk, err := conn.DesktopApps(ctx); err == nil {
+		for _, a := range desk {
+			names[a.Name] = true
+		}
+	}
+	if len(names) == 0 {
+		return nil, errors.New("accessibility bus: no connections found")
+	}
+	slow := &Conn{c: conn.c, perCall: AppRootTimeout}
+	var out []App
+	for n := range names {
+		p, err := conn.PID(ctx, n)
+		if err != nil || p != pid {
+			continue
+		}
+		info := appInfo(ctx, slow, Ref{Name: n, Path: PathAppRoot})
+		info.PID = p
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+// appInfo reads toolkit data and the top-level frames of one app root.
+// Errors on one field or frame do not abort the others.
+func appInfo(ctx context.Context, conn *Conn, a Ref) App {
+	info := App{Ref: a}
+	if t, err := conn.ToolkitName(ctx, a); err == nil {
+		info.Toolkit = t
+	}
+	if v, err := conn.ToolkitVersion(ctx, a); err == nil {
+		info.Version = v
+	}
+	if children, err := conn.Children(ctx, a); err == nil {
+		for _, ch := range children {
+			f := Frame{Ref: ch}
+			if n, err := conn.Name(ctx, ch); err == nil {
+				f.Name = n
+			}
+			if ext, err := conn.GetExtents(ctx, ch, CoordWindow); err == nil {
+				f.Ext = ext
+			}
+			if st, err := conn.State(ctx, ch); err == nil {
+				f.Active = HasState(st, StateActive)
+			}
+			info.Frames = append(info.Frames, f)
+		}
+	}
+	return info
 }
 
 // frameTolerance is the per-axis pixel slack allowed when matching an AT-SPI

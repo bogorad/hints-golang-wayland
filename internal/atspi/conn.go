@@ -107,3 +107,17 @@ func (c *Conn) PID(ctx context.Context, name string) (uint32, error) {
 	}
 	return pid, nil
 }
+
+// ListNames returns every name on the accessibility bus (unique ":1.N" names
+// and well-known names). It asks the bus daemon, not the AT-SPI registry.
+func (c *Conn) ListNames(ctx context.Context) ([]string, error) {
+	call, err := c.call(ctx, NameDBus, "/org/freedesktop/DBus", IfaceDBus, "ListNames")
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	if err := call.Store(&names); err != nil {
+		return nil, err
+	}
+	return names, nil
+}

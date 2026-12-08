@@ -51,7 +51,7 @@ func runHints(cfg config.Config) int {
 	}
 	defer conn.Close()
 
-	apps, err := atspi.Discover(ctx, conn)
+	apps, err := atspi.DiscoverPID(ctx, conn, focused.PID)
 	if err != nil {
 		return fail(err)
 	}

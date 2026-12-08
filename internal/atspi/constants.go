@@ -13,6 +13,7 @@ const (
 const (
 	PathBus         = "/org/a11y/bus"
 	PathDesktopRoot = "/org/a11y/atspi/accessible/root"
+	PathAppRoot     = "/org/a11y/atspi/accessible/root" // same path on each app name
 	PathNull        = "/org/a11y/atspi/null"
 	NameRegistry    = "org.a11y.atspi.Registry"
 	NameDBus        = "org.freedesktop.DBus"
