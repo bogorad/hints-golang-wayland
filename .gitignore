@@ -1,0 +1,11 @@
+*.db
+*.gate.lock*
+*.out
+*.test
+.beads-credential-key
+.beads/proxieddb/
+.direnv/
+.dolt/
+/hints-golang-wayland
+result
+result-*

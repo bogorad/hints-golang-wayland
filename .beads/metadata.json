@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "server",
+  "dolt_database": "hints_golang_wayland",
+  "project_id": "b7a475d3-f57b-4c51-ae00-fba6687a9215"
+}

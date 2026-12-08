@@ -1,0 +1,21 @@
+{
+  "alphabet": "asdfghjklqwertyuiopzxcvbnm",
+  "uppercase": true,
+  "font_size": 16,
+  "colors": {
+    "text": "#ffff00",
+    "background": "#000000c0",
+    "typed": "#ffff00"
+  },
+  "timeout_seconds": 30,
+  "apps": {
+    "md-preview": {
+      "hide_roles": ["push button"],
+      "show_roles": ["static"],
+      "descend_roles": ["scroll pane", "viewport"],
+      "offset": { "x": 0, "y": 0 },
+      "min_size": 0,
+      "wake_chromium": false
+    }
+  }
+}
