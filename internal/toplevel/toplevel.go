@@ -4,6 +4,9 @@
 // protocol. Foreign-toplevel gives no window position and no PID, so this
 // package never guesses an origin: the caller must prove the window fills one
 // output.
+//
+// A proxy ID is valid only on one Wayland connection. So the package keeps one
+// connection open for the re-check that runs just before the overlay.
 package toplevel
 
 import (
@@ -26,11 +29,13 @@ var (
 	ErrNoActivated = errors.New("no activated toplevel")
 	// ErrMultipleActivated means more than one toplevel is activated.
 	ErrMultipleActivated = errors.New("more than one activated toplevel")
+	// ErrChanged means the focused window changed after it was read.
+	ErrChanged = errors.New("focused window changed while reading it; run again")
 )
 
-// readTimeout bounds one Read call. A roundtrip has no deadline of its own, so
-// a compositor that stops answering must not hang the tool. This stays well
-// inside the caller's watchdog budget.
+// readTimeout bounds one read or re-check roundtrip. A roundtrip has no
+// deadline of its own, so a compositor that stops answering must not hang the
+// tool. This stays well inside the caller's watchdog budget.
 const readTimeout = 3 * time.Second
 
 // outputRounds is the most roundtrips the reader does while it waits for the
@@ -46,7 +51,6 @@ type Output struct {
 
 // Toplevel is one activated window as the compositor reports it.
 type Toplevel struct {
-	ID         uint32 // stable identity for one run (the proxy ID)
 	Title      string
 	AppID      string
 	Maximized  bool
@@ -55,11 +59,21 @@ type Toplevel struct {
 	Outputs    []Output
 }
 
-// Read opens its own Wayland connection (WAYLAND_DISPLAY), reads every
-// toplevel, and returns the single activated one. It closes the connection
-// before it returns. It fails when no foreign-toplevel global is present, when
-// no toplevel is activated, or when more than one is activated.
-func Read(ctx context.Context) (*Toplevel, error) {
+// Session holds one foreign-toplevel connection with the activated handle. The
+// caller must Close it.
+type Session struct {
+	display *client.Display
+	r       *reader
+	handle  *topInfo
+	top     *Toplevel
+	closed  bool
+}
+
+// Open connects to WAYLAND_DISPLAY, reads every toplevel, and returns a
+// session with the single activated one. The connection stays open so Recheck
+// can watch the same handle. Open fails when no foreign-toplevel global is
+// present, when no toplevel is activated, or when more than one is activated.
+func Open(ctx context.Context) (*Session, error) {
 	display, err := client.Connect("")
 	if err != nil {
 		return nil, fmt.Errorf("toplevel: connect: %w", err)
@@ -68,32 +82,85 @@ func Read(ctx context.Context) (*Toplevel, error) {
 		display: display,
 		outputs: map[uint32]*outputInfo{},
 	}
-
-	type result struct {
-		top *Toplevel
-		err error
+	if err := r.run(ctx); err != nil {
+		_ = display.Context().Close()
+		return nil, err
 	}
-	ch := make(chan result, 1)
-	go func() {
-		top, err := r.run()
-		ch <- result{top, err}
-	}()
+	handle, err := r.activatedHandle()
+	if err != nil {
+		_ = display.Context().Close()
+		return nil, err
+	}
+	return &Session{display: display, r: r, handle: handle, top: r.toplevelOf(handle)}, nil
+}
 
+// Toplevel returns the activated toplevel read at Open.
+func (s *Session) Toplevel() *Toplevel { return s.top }
+
+// Recheck does one roundtrip on the open connection and reports ErrChanged if
+// the same handle is closed, lost activation or maximized/fullscreen, changed
+// title, or no longer sits on the same single output with the same logical
+// geometry. It closes the connection in all cases.
+func (s *Session) Recheck(ctx context.Context) error {
+	if s.closed {
+		return ErrChanged
+	}
+	err := withDeadline(ctx, s.display, func() error { return s.display.Roundtrip() })
+	s.Close()
+	if err != nil {
+		return err
+	}
+	if s.changed() {
+		return ErrChanged
+	}
+	return nil
+}
+
+// Close closes the connection. It is safe to call more than once.
+func (s *Session) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	return s.display.Context().Close()
+}
+
+func (s *Session) changed() bool {
+	h := s.handle
+	if h.closed || !h.activated || h.maximized != s.top.Maximized || h.fullscreen != s.top.Fullscreen || h.title != s.top.Title {
+		return true
+	}
+	outs := s.r.outputsOf(h)
+	if len(outs) != 1 || len(s.top.Outputs) != 1 {
+		return true
+	}
+	return outs[0] != s.top.Outputs[0]
+}
+
+// withDeadline runs fn and closes the connection if ctx ends or the deadline
+// passes, so a blocked roundtrip cannot hang the tool.
+func withDeadline(ctx context.Context, display *client.Display, fn func() error) error {
+	ch := make(chan error, 1)
+	go func() { ch <- fn() }()
 	timer := time.NewTimer(readTimeout)
 	defer timer.Stop()
 	select {
-	case res := <-ch:
-		_ = display.Context().Close()
-		return res.top, res.err
+	case err := <-ch:
+		return err
 	case <-ctx.Done():
 		_ = display.Context().Close()
 		<-ch
-		return nil, ctx.Err()
+		return ctx.Err()
 	case <-timer.C:
 		_ = display.Context().Close()
 		<-ch
-		return nil, fmt.Errorf("toplevel: timeout reading compositor state")
+		return fmt.Errorf("toplevel: timeout reading compositor state")
 	}
+}
+
+// roundtrip runs one wl_display roundtrip with the 3 s deadline.
+func (r *reader) roundtrip(ctx context.Context) error {
+	return withDeadline(ctx, r.display, func() error { return r.display.Roundtrip() })
 }
 
 type outputInfo struct {
@@ -106,12 +173,12 @@ type outputInfo struct {
 }
 
 type topInfo struct {
-	id         uint32
 	title      string
 	appID      string
 	maximized  bool
 	fullscreen bool
 	activated  bool
+	closed     bool
 	outputIDs  []uint32
 	done       bool
 }
@@ -130,7 +197,7 @@ type reader struct {
 	mgrVersion uint32
 }
 
-func (r *reader) run() (*Toplevel, error) {
+func (r *reader) run(ctx context.Context) error {
 	d := r.display
 	c := d.Context()
 	var runErr error
@@ -140,7 +207,7 @@ func (r *reader) run() (*Toplevel, error) {
 
 	registry, err := d.GetRegistry()
 	if err != nil {
-		return nil, fmt.Errorf("toplevel: get registry: %w", err)
+		return fmt.Errorf("toplevel: get registry: %w", err)
 	}
 	registry.SetGlobalHandler(func(e client.RegistryGlobalEvent) {
 		bind := func(dst client.Proxy) {
@@ -161,17 +228,17 @@ func (r *reader) run() (*Toplevel, error) {
 		}
 	})
 
-	if err := d.Roundtrip(); err != nil {
+	if err := r.roundtrip(ctx); err != nil {
 		if runErr != nil {
-			return nil, runErr
+			return runErr
 		}
-		return nil, fmt.Errorf("toplevel: registry roundtrip: %w", err)
+		return fmt.Errorf("toplevel: registry roundtrip: %w", err)
 	}
 	if runErr != nil {
-		return nil, runErr
+		return runErr
 	}
 	if r.mgrIface == "" {
-		return nil, ErrUnsupported
+		return ErrUnsupported
 	}
 	// All wl_output globals are bound now (the first roundtrip finished), so
 	// binding the manager here lets the compositor attach output_enter events
@@ -179,7 +246,7 @@ func (r *reader) run() (*Toplevel, error) {
 	r.mgr = wlr_toplevel.NewForeignToplevelManager(c)
 	r.mgr.SetToplevelHandler(r.onToplevel)
 	if err := registry.Bind(r.mgrGlobal, r.mgrIface, r.mgrVersion, r.mgr); err != nil {
-		return nil, fmt.Errorf("toplevel: bind manager: %w", err)
+		return fmt.Errorf("toplevel: bind manager: %w", err)
 	}
 	if r.xdgMgr != nil {
 		for _, o := range r.outputs {
@@ -193,14 +260,14 @@ func (r *reader) run() (*Toplevel, error) {
 	stable := 0
 	for i := 0; i < outputRounds; i++ {
 		before := len(r.tops)
-		if err := d.Roundtrip(); err != nil {
+		if err := r.roundtrip(ctx); err != nil {
 			if runErr != nil {
-				return nil, runErr
+				return runErr
 			}
-			return nil, fmt.Errorf("toplevel: roundtrip: %w", err)
+			return fmt.Errorf("toplevel: roundtrip: %w", err)
 		}
 		if runErr != nil {
-			return nil, runErr
+			return runErr
 		}
 		if len(r.tops) == before && r.allDone() && r.allOutputsLoaded() {
 			stable++
@@ -211,8 +278,7 @@ func (r *reader) run() (*Toplevel, error) {
 			stable = 0
 		}
 	}
-
-	return r.activated()
+	return nil
 }
 
 func (r *reader) onToplevel(e wlr_toplevel.ForeignToplevelManagerToplevelEvent) {
@@ -220,7 +286,7 @@ func (r *reader) onToplevel(e wlr_toplevel.ForeignToplevelManagerToplevelEvent) 
 	if h == nil {
 		return
 	}
-	t := &topInfo{id: h.ID()}
+	t := &topInfo{}
 	r.tops = append(r.tops, t)
 
 	h.SetTitleHandler(func(e wlr_toplevel.ForeignToplevelHandleTitleEvent) { t.title = e.Title })
@@ -244,6 +310,7 @@ func (r *reader) onToplevel(e wlr_toplevel.ForeignToplevelManagerToplevelEvent) 
 	})
 	h.SetStateHandler(func(e wlr_toplevel.ForeignToplevelHandleStateEvent) { t.setState(e.State) })
 	h.SetDoneHandler(func(wlr_toplevel.ForeignToplevelHandleDoneEvent) { t.done = true })
+	h.SetClosedHandler(func(wlr_toplevel.ForeignToplevelHandleClosedEvent) { t.closed = true })
 }
 
 func (t *topInfo) setState(b []byte) {
@@ -292,7 +359,19 @@ func (r *reader) allOutputsLoaded() bool {
 	return true
 }
 
-func (r *reader) activated() (*Toplevel, error) {
+func (r *reader) outputsOf(t *topInfo) []Output {
+	out := make([]Output, 0, len(t.outputIDs))
+	for _, id := range t.outputIDs {
+		o := r.outputs[id]
+		if o == nil {
+			continue
+		}
+		out = append(out, Output{Name: o.name, X: o.x, Y: o.y, W: o.w, H: o.h})
+	}
+	return out
+}
+
+func (r *reader) activatedHandle() (*topInfo, error) {
 	var acts []*topInfo
 	for _, t := range r.tops {
 		if t.activated {
@@ -303,24 +382,19 @@ func (r *reader) activated() (*Toplevel, error) {
 	case 0:
 		return nil, ErrNoActivated
 	case 1:
+		return acts[0], nil
 	default:
 		return nil, ErrMultipleActivated
 	}
-	t := acts[0]
-	out := &Toplevel{
-		ID:         t.id,
+}
+
+func (r *reader) toplevelOf(t *topInfo) *Toplevel {
+	return &Toplevel{
 		Title:      t.title,
 		AppID:      t.appID,
 		Maximized:  t.maximized,
 		Fullscreen: t.fullscreen,
 		Activated:  t.activated,
+		Outputs:    r.outputsOf(t),
 	}
-	for _, id := range t.outputIDs {
-		o := r.outputs[id]
-		if o == nil {
-			continue
-		}
-		out.Outputs = append(out.Outputs, Output{Name: o.name, X: o.x, Y: o.y, W: o.w, H: o.h})
-	}
-	return out, nil
 }

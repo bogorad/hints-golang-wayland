@@ -1,6 +1,9 @@
 package atspi
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // HasState reports whether the state bitset holds the given state value.
 func HasState(states []uint32, bit uint32) bool {
@@ -47,17 +50,18 @@ func (c *Conn) State(ctx context.Context, r Ref) ([]uint32, error) {
 	return out, nil
 }
 
-// Name reads the element name of r. Callers must never log this.
+// Name reads the element name of r. The name is the D-Bus property "Name" of
+// org.a11y.atspi.Accessible, not a method. Callers must never log this.
 func (c *Conn) Name(ctx context.Context, r Ref) (string, error) {
-	call, err := c.call(ctx, r.Name, r.Path, IfaceAccessible, "GetName")
+	v, err := c.getProp(ctx, r, IfaceAccessible, "Name")
 	if err != nil {
 		return "", err
 	}
-	var out string
-	if err := call.Store(&out); err != nil {
-		return "", err
+	s, ok := v.Value().(string)
+	if !ok {
+		return "", fmt.Errorf("Name: unexpected type %T", v.Value())
 	}
-	return out, nil
+	return s, nil
 }
 
 // GetAttributes reads org.a11y.atspi.Accessible.GetAttributes for r.

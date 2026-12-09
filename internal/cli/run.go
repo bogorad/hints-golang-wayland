@@ -116,10 +116,12 @@ func runSway(ctx context.Context, cfg config.Config) int {
 // unless the window is maximized or fullscreen on exactly one output. Then the
 // frame fills the output and its origin is the output's logical origin.
 func runLabwc(ctx context.Context, cfg config.Config) int {
-	top, err := toplevel.Read(ctx)
+	sess, err := toplevel.Open(ctx)
 	if err != nil {
 		return fail(err)
 	}
+	defer sess.Close()
+	top := sess.Toplevel()
 	if err := requireLabwc(top); err != nil {
 		return fail(err)
 	}
@@ -139,6 +141,7 @@ func runLabwc(ctx context.Context, cfg config.Config) int {
 	if err != nil {
 		return fail(err)
 	}
+	debugFrames(top.Title, apps, out.W, out.H)
 	app, frame, err := atspi.SelectNoPID(apps, top.Title, out.W, out.H)
 	if err != nil {
 		return fail(err)
@@ -154,7 +157,7 @@ func runLabwc(ctx context.Context, cfg config.Config) int {
 		origin:  hints.Point{X: out.X, Y: out.Y},
 		offset:  0,
 		output:  out.Name,
-		recheck: func() error { return sameToplevel(ctx, top) },
+		recheck: func() error { return sess.Recheck(ctx) },
 	})
 }
 
@@ -250,28 +253,21 @@ func finishRun(ctx context.Context, cfg config.Config, in runInput) int {
 	return 0
 }
 
-// sameToplevel re-reads the activated toplevel on a new connection and fails
-// if it is not the same window at the same place and size as before.
-func sameToplevel(ctx context.Context, before *toplevel.Toplevel) error {
-	now, err := toplevel.Read(ctx)
-	if err != nil {
-		return err
+// debugFrames prints one line per frame on the accessibility bus when
+// HINTS_DEBUG is set. It shows only the ACTIVE flag, whether the name equals
+// the title (true/false, never the name text), and the frame size against the
+// output size. It never logs element names or text.
+func debugFrames(title string, apps []atspi.App, outW, outH int32) {
+	if os.Getenv("HINTS_DEBUG") == "" {
+		return
 	}
-	if now.ID != before.ID || now.Title != before.Title ||
-		now.Maximized != before.Maximized || now.Fullscreen != before.Fullscreen ||
-		!sameOutputGeometry(now.Outputs, before.Outputs) {
-		return fmt.Errorf("focused window changed while reading it; run again")
+	for _, a := range apps {
+		for _, f := range a.Frames {
+			fmt.Fprintf(os.Stderr,
+				"hints: debug: frame active=%t name-match=%t frame=%dx%d output=%dx%d\n",
+				f.Active, f.Name == title, f.Ext.W, f.Ext.H, outW, outH)
+		}
 	}
-	return nil
-}
-
-// sameOutputGeometry reports whether both lists name one output with the same
-// single-output logical geometry.
-func sameOutputGeometry(a, b []toplevel.Output) bool {
-	if len(a) != 1 || len(b) != 1 {
-		return false
-	}
-	return a[0] == b[0]
 }
 
 func roleSet(roles []uint32) map[uint32]bool {
