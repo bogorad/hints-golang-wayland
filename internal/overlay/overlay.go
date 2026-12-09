@@ -101,6 +101,7 @@ type app struct {
 	vpointer  *wlr_virtual_pointer.VirtualPointer
 	keyboard  *client.Keyboard
 	keymap    map[uint32]rune
+	mods      modGuard
 
 	hints    []Hint
 	filter   *hints.Filter
@@ -150,6 +151,7 @@ func Run(ctx context.Context, outputName string, hs []Hint, opts Options) (Resul
 		done:     make(chan struct{}),
 		output:   outputName,
 		opts:     opts,
+		mods:     newModGuard(),
 	}
 	for _, r := range alphabet {
 		a.alphabet[r] = true
@@ -315,8 +317,12 @@ func (a *app) onCapabilities(e client.SeatCapabilitiesEvent) {
 	}
 	a.keyboard = kb
 	kb.SetKeymapHandler(a.onKeymap)
-	kb.SetEnterHandler(func(client.KeyboardEnterEvent) { a.seenKb = true })
+	kb.SetEnterHandler(func(client.KeyboardEnterEvent) {
+		a.seenKb = true
+		a.mods.enter()
+	})
 	kb.SetLeaveHandler(func(client.KeyboardLeaveEvent) {
+		a.mods.leave()
 		a.mu.Lock()
 		active := a.seenKb && !a.stopping
 		a.mu.Unlock()
@@ -325,6 +331,16 @@ func (a *app) onCapabilities(e client.SeatCapabilitiesEvent) {
 		}
 	})
 	kb.SetKeyHandler(a.onKey)
+	kb.SetModifiersHandler(a.onModifiers)
+}
+
+// onModifiers cancels the run when a command modifier becomes pressed that was
+// not held at keyboard enter. This catches a labwc keybinding (for example
+// Alt+Tab) that raises another window without a foreign-toplevel event.
+func (a *app) onModifiers(e client.KeyboardModifiersEvent) {
+	if a.mods.modifiers(e.ModsDepressed, e.ModsLatched) {
+		a.cancelNow()
+	}
 }
 
 func (a *app) pollOutputs() {
@@ -414,10 +430,12 @@ func (a *app) createSurface() error {
 
 	// The keyboard shortcuts inhibitor is optional: labwc does not offer it.
 	// With it the compositor sends shortcut keys to the overlay. Without it
-	// labwc still runs its own keybindings (A-Tab, A-F4, workspace keys) and
-	// sends no keyboard leave. On labwc the toplevel watch guards the run: a
-	// window change cancels the overlay, so a leaked keybinding cannot click a
-	// stale point. Only a present global is used; Sway is unchanged.
+	// labwc runs its own keybindings (A-Tab, A-F4, workspace keys) under the
+	// overlay and reports focus only after the overlay ends. So the toplevel
+	// watch can miss a keybinding that raises another window. The keyboard
+	// handler guards this: it cancels on a new Ctrl, Alt or Super press and on
+	// a key press while such a modifier is held. Only a present global is
+	// used; Sway is unchanged.
 	if a.ksi != nil {
 		inhib, err := a.ksi.InhibitShortcuts(surface, a.seat)
 		if err != nil {
@@ -640,6 +658,12 @@ func (a *app) onKeymap(e client.KeyboardKeymapEvent) {
 
 func (a *app) onKey(e client.KeyboardKeyEvent) {
 	if e.State != uint32(client.KeyboardKeyStatePressed) || a.isStopping() {
+		return
+	}
+	// A key press while a command modifier is held is a compositor binding,
+	// not a label key. Cancel and never click.
+	if a.mods.keyPress() {
+		a.cancelNow()
 		return
 	}
 	switch e.Key {

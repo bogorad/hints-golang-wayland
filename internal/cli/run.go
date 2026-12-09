@@ -157,7 +157,7 @@ func runLabwc(ctx context.Context, cfg config.Config) int {
 	// accessibility bus holds only this compositor's apps, so a unique title
 	// ties the frame to the window.
 	if top.TitleCount > 1 {
-		return fail(atspi.ErrAmbiguous)
+		return fail(errors.New("two windows have the same title; close one or rename it"))
 	}
 	out := top.Outputs[0]
 
