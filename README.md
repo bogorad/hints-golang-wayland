@@ -1,14 +1,15 @@
 # hints-golang-wayland
 
-Keyboard hint clicking for Sway, in pure Go.
+Keyboard hint clicking for Sway and labwc, in pure Go.
 
 Press a key. Short labels appear on the clickable parts of the focused
 window. Type a label. The labels go away, and the tool clicks that spot once.
 Esc cancels, and a cancel never clicks.
 
-Status: v0.1.0. It works on Sway with GTK, Qt, WebKitGTK, and Electron apps
-that have accessibility turned on. It is used daily on one machine. Expect
-rough edges with other apps.
+Status: v0.1.0 plus labwc mode. It works on Sway, and on labwc for
+maximized or fullscreen windows. It works with GTK, Qt, WebKitGTK, and
+Electron apps that have accessibility turned on. It is used daily on one
+machine. Expect rough edges with other apps.
 
 ## How it works
 
@@ -108,6 +109,39 @@ The tool then shows a desktop notification with the reason.
 An app reads these settings only when it starts. Restart the app after you
 change them.
 
+## labwc
+
+What works:
+
+- Windows that are maximized or fullscreen on one output.
+- One labwc, for example a nested labwc.
+
+What it needs:
+
+- `AT_SPI_BUS_ADDRESS`, or a session bus that has `org.a11y.Bus`.
+- `LABWC_PID` or `XDG_CURRENT_DESKTOP` with `labwc`. labwc sets them itself.
+
+Key binding in `rc.xml`:
+
+```xml
+<keybind key="W-i"><action name="Execute" command="hints-golang-wayland" /></keybind>
+```
+
+Limits. The tool refuses, with no click, in these cases:
+
+- The window is not maximized or fullscreen on exactly one output.
+- Another window has the same title.
+- The app is not on the accessibility bus, or no single frame has the
+  window title and the size of the output.
+- The window, its title, its output, or the window list changes during the
+  run.
+
+labwc runs its own key bindings under the overlay. The tool cancels the run
+on such a key, but labwc may still move or switch the window.
+
+Set `HINTS_DEBUG=1` to write the match reasons per frame to stderr. It never
+writes names or text.
+
 ## Configure
 
 Each option exists both as a config-file key and as a command-line flag. The
@@ -150,6 +184,9 @@ Exit codes: 0 clicked, 1 cancelled, 2 error.
   window moved, changed, or lost focus, it stops with no click.
 - If two windows of one app match equally, the tool refuses instead of
   guessing.
+- The overlay cancels on a new Ctrl, Alt, or Super press, and on any key
+  press while one of those is held. A modifier held when the overlay opens
+  (for example Super from Super+I) does not count. This holds on Sway too.
 - A watchdog ends a stuck run. Sway then removes the overlay and frees the
   keyboard.
 - The tool never writes element names or text to logs or notifications.
@@ -159,7 +196,7 @@ read the accessibility tree of your apps while accessibility is on.
 
 ## Limits
 
-- Sway only. Labwc support belongs to another project.
+- Sway, and labwc for maximized or fullscreen windows only.
 - Left-click only.
 - Menus and pop-ups that close when they lose focus cannot get labels.
 - Chrome web pages are not a target.

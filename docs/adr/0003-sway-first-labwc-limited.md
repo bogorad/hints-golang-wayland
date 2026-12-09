@@ -5,8 +5,8 @@ Status: `proposed`
 ## Context
 
 Locked project call: Sway is mandatory.
-Labwc work belongs to another project (operator
-decision 2026-12-08). Both are wlroots compositors.
+Labwc has a restricted mode in this project (operator
+decision 2026-12-09). Both are wlroots compositors.
 One asymmetry decides the support matrix. AT-SPI screen
 coordinates are invalid on Wayland: the window origin
 is reported as 0,0. Only window-relative extents are
@@ -35,47 +35,79 @@ geometry or PID source. Evidence: `../RESEARCH.md`.
   hard-coded into the hint engine. The adapter interface
   stays compositor-neutral, so another project can add
   a Labwc adapter without core changes.
-- Labwc restricted mode and spike D: TBD — owned by
-  another project. This project builds no Labwc adapter,
-  runs no Labwc spike, and has no Labwc gate.
-- v1 on Labwc, and on any compositor without the Sway
-  IPC socket: the adapter probe finds no Sway IPC, and
-  the tool exits with one clear unsupported error
-  (exit 5). It never guesses an origin.
-- Handover notes for the other project (facts, not v1
-  work): only a fullscreen window has its origin at the
-  output origin. A maximized window fills the usable
-  area, not the output; panels and a server-side title
-  bar move its content origin (likely, review F-12). A
-  probe layer surface (zone 0, all anchors) can give the
-  usable area size. Any Labwc mode needs a pre-click
-  re-check of equal strength (ADR-0004), for example
-  from foreign-toplevel state.
-- Foreign-toplevel data (title, `app_id`, activated
-  state) may support window matching. It never replaces
-  a geometry source, because it carries none.
+- Mode choice: `$SWAYSOCK` set means the Sway path, as
+  before. Else `LABWC_PID` non-empty, or
+  `XDG_CURRENT_DESKTOP` containing `labwc`, means labwc
+  mode. Else the tool exits with one clear unsupported
+  error (exit 2). It never guesses an origin. The code
+  never used exit 5.
+- Labwc restricted mode reads the activated window with
+  the wlroots foreign-toplevel protocol
+  (`internal/toplevel`). It runs only when that window
+  is maximized or fullscreen on exactly one output.
+  Any other state is refused.
+- Labwc has no window PID. The window match uses the
+  title. The title must be unique among the compositor
+  windows. If another window has the same title, the
+  run refuses ("two windows have the same title; close
+  one or rename it"). On the AT-SPI bus the source takes
+  the frames whose name equals the title. If more than
+  one remains, it keeps the ACTIVE ones. Exactly one
+  frame must remain. ACTIVE is a preference, not a need:
+  Chromium on labwc never sets ACTIVE on its frame.
+- The size proof: the frame size must be within 2 px of
+  the output logical size. Else the run refuses. The
+  origin is the output logical origin. The frame offset
+  is 0. The size check proves that there is no title
+  bar, shadow, or exclusive zone.
+- The tool keeps the foreign-toplevel connection open
+  for the whole run. Any event for the target window
+  (title, `app_id`, state, output, closed), any new
+  window, or any output change cancels the run. The same
+  check runs right before the click (overlay
+  `Options.BeforeClick`).
+- Labwc has no keyboard-shortcuts-inhibit, so the
+  inhibitor is optional. Labwc runs its own key bindings
+  under the overlay, and reports focus changes only
+  after the overlay ends. Therefore the overlay cancels
+  on any new Ctrl, Alt, or Super press after it opens,
+  and on any key press while one of those is held.
+  Modifiers held when the overlay opens (for example
+  Super from Super+I) are a baseline. This guard runs on
+  Sway too.
+- Limits: no click on windows that are not maximized or
+  fullscreen. Labwc bindings still run under the
+  overlay. The tool cancels, but labwc may still move or
+  switch the window.
+- Foreign-toplevel data (title, `app_id`, state, output)
+  gives the window match and the watch. It carries no
+  geometry. In labwc mode the geometry is the output
+  logical box, proven by the size check.
 
 ## Consequences
 
 - Sway users get correct hints for tiled, floating, and
   multi-output windows, as far as AT-SPI data is sound.
-- Labwc users get the unsupported error in v1. That is
-  honest and testable. Wrong clicks are worse than no
-  clicks.
-- Labwc support, its acceptance criteria, and its spike
-  are TBD — owned by another project. That project uses
-  the adapter seam. A future Labwc geometry source (new
-  protocol, new compositor feature) needs no core
-  rewrite.
+- Labwc users get hints for maximized and fullscreen
+  windows. Other windows get a clear refusal. Wrong
+  clicks are worse than no clicks.
+- A compositor that is neither Sway nor labwc gets the
+  unsupported error (exit 2).
+- A future Labwc geometry source (new protocol, new
+  compositor feature) could lift the maximized limit
+  with no core rewrite.
 - XWayland windows get a clear unsupported error.
 
 ## Required practices
 
-- This project makes no Labwc support claim in code,
-  docs, or release notes.
-- Window matching follows ADR-0002: PID, frame size,
-  and in-memory name, all together. More than one
-  passing frame refuses the run. `../ARCHITECTURE.md`
+- Labwc support claims say "maximized or fullscreen
+  only" in code, docs, and release notes.
+- On Sway, window matching follows ADR-0002: PID, frame
+  size, and in-memory name, all together. More than one
+  passing frame refuses the run. On labwc, the variant
+  in ADR-0002 applies.
+- `HINTS_DEBUG=1` writes per-frame match reasons to
+  stderr. It never writes names or text. `../ARCHITECTURE.md`
   names this ambiguity rule.
 - `doctor` warns when the main Sway config, read with
   `get_config`, has a rule that maps pointers
@@ -113,19 +145,39 @@ geometry or PID source. Evidence: `../RESEARCH.md`.
 - Content box differs between the tree reads before and
   after the snapshot: cancel, no click.
 - Focused node is not `xdg_shell`: unsupported error.
-- No Sway IPC socket (for example on Labwc): unsupported
-  error, no overlay.
+- Neither Sway nor labwc detected: unsupported error
+  (exit 2), no overlay.
+- Labwc: the window is not maximized or fullscreen on
+  exactly one output: refusal, no overlay.
+- Labwc: another window has the same title: refusal.
+- Labwc: no frame, more than one frame, or a frame whose
+  size is not within 2 px of the output size: refusal.
+- Labwc: any foreign-toplevel event for the target, a
+  new window, or an output change: cancel, no click.
+- A new Ctrl, Alt, or Super press, or any key press
+  while one is held: cancel, no click. Labwc may still
+  act on that key.
 
 ## Exceptions and deviations
 
-- None for Sway. Labwc: TBD — owned by another project.
+- None for Sway. Labwc: restricted mode only, as above.
+  Labwc has no spike D and no non-maximized mode.
 
 ## Verification
 
 - Sway integration gate is blocking. A unit test checks
-  that a compositor without Sway IPC gives the
-  unsupported error. Labwc gate: TBD — owned by another
-  project. See `../ARCHITECTURE.md`.
+  that a compositor that is neither Sway nor labwc gives
+  the unsupported error. Labwc gate: unit tests for mode
+  choice, refusals, and the modifier guard. Live proof
+  on HPE (labwc 0.20.2, nested labwc room, Chromium in a
+  container, private accessibility bus): 17 labels at
+  the element centres (0 px in the dump, 1 px or less on
+  screen); a typed label clicked the right button; Esc
+  gave exit 1 with no click; not maximized, app not on
+  the bus, and same title twice all refused; Alt+Tab,
+  bare Super, and Super held with an arrow key under the
+  overlay all cancelled with no click. See
+  `../ARCHITECTURE.md`.
 
 ## Amendments
 
@@ -148,6 +200,15 @@ geometry or PID source. Evidence: `../RESEARCH.md`.
   origin. The compositor-neutral adapter seam stays.
   The fullscreen and maximized facts stay as handover
   notes. The title is unchanged.
+
+- 2026-12-09, labwc mode merged into this project
+  (operator decision and authorization 2026-12-09).
+  The 2026-12-08 move of Labwc to another project is
+  reversed. Labwc restricted mode is maximized or
+  fullscreen only, with title uniqueness, a size proof,
+  a foreign-toplevel watch, and a modifier guard. The
+  unsupported error is exit 2, not exit 5. The title and
+  the status line are unchanged.
 
 ## Related
 

@@ -91,8 +91,18 @@ Collection (verified again by spike B).
   - The frame name equals the Sway `name`, compared in
     memory only, never logged. An empty frame name skips
     this test.
-  More than one passing frame refuses the run. The
-  `window:activate` cache only orders the candidates.
+  More than one passing frame refuses the run.
+  Labwc variant (no PID, ADR-0003): the title must be
+  unique among the compositor windows. The source takes
+  the frames whose name equals the title. If more than
+  one remains, it keeps the ACTIVE ones. Exactly one
+  must remain, and its size must be within 2 px of the
+  output logical size. Else the run refuses. ACTIVE is a
+  preference only: Chromium on labwc never sets it.
+  AT-SPI `Name` is a D-Bus property, not a `GetName`
+  method. The name test reads the property. On Sway, a
+  unique name match must also pass the 60 px size check.
+  The `window:activate` cache only orders the candidates.
   It never decides alone. The ACTIVE state is not used:
   the overlay grab deactivates the target before the
   match (verified, repair review R-2, Sway `seat.c`).
@@ -235,6 +245,17 @@ Collection (verified again by spike B).
   52, GTK4 0; one app). Hit test, PID, timeout, and
   limiter results recorded. Open items from spike B are
   listed under Verification.
+
+- 2026-12-09, labwc variant of the window match
+  (operator decision and authorization 2026-12-09, see
+  ADR-0003). No PID: unique title, exactly one
+  same-name frame, and a size match. Fix for both paths:
+  `Name` is a property, not a `GetName` method. Before
+  the fix every frame name was empty, so on Sway the
+  title step never narrowed anything. Now a unique name
+  match on Sway must also pass the 60 px size check.
+  `HINTS_DEBUG=1` writes per-frame match reasons to
+  stderr, never names or text.
 
 ## Related
 

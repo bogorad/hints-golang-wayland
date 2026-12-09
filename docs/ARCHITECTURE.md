@@ -16,8 +16,8 @@ shows labels on a Wayland layer-shell overlay, re-checks
 the target, and sends one left-click through the wlroots
 virtual-pointer protocol. Sway supplies window geometry
 and change events over its IPC socket. Everything else is
-behind interfaces so later work (a JEV element source,
-a Labwc adapter from another project) does not rewrite
+behind interfaces so later work (a JEV element source)
+does not rewrite
 the core.
 
 The first rule: never click a wrong place. Any doubt
@@ -54,9 +54,8 @@ Boundaries that matter most:
   content box, `visible`, workspace and its visibility,
   shell type, app ID, process ID, window name, output
   list with logical geometry and scale, and a change
-  event stream for one run. A Labwc adapter can join
-  behind the same interface; that work is TBD — owned by
-  another project.
+  event stream for one run. Labwc mode (restricted, see
+  "Labwc position") does not use this interface.
 - The overlay never decides a click. It returns a chosen
   element index or a cancel. The run engine destroys the
   surface first, re-checks the target, then calls the
@@ -507,12 +506,11 @@ Consequences:
   ("Coordinate transform" step 6). An output-bound
   pointer is not used: Sway maps it to that output
   (verified, review F-03).
-- Foreign-toplevel gives title, app ID, and state
-  (including activated), but no geometry and no process
+- Foreign-toplevel gives title, app ID, state (including
+  activated), and output, but no geometry and no process
   ID. On Sway it is redundant with IPC. On Labwc it
-  identifies the focused window but cannot place labels.
-  That single gap is why Labwc arbitrary-window hints are
-  blocked in v1.
+  identifies the window and watches it; the geometry
+  comes from the output box (see "Labwc position").
 - Portals give no element tree and no window geometry on
   wlroots, and input portals are not implemented there.
   Portals are not part of this design.
@@ -926,30 +924,34 @@ written to disk by a hint run except log events.
 The protocol path (layer-shell, virtual pointer,
 fractional scale) exists on Labwc. The geometry path does
 not: foreign-toplevel reports no origin and no process
-ID, and Labwc has no IPC. Therefore:
+ID, and Labwc has no IPC. Labwc mode (operator decision
+2026-12-09, ADR-0003) is therefore restricted:
 
-- v1 core stays compositor-neutral through the adapter
-  interface. Sway is the first and only implementation
-  in this project. Sway is never hard-coded into the
-  hint engine, so another project can add a Labwc
-  adapter without core changes.
-- Labwc restricted mode, spike D, and every Labwc gate:
-  TBD — owned by another project (operator decision
-  2026-12-08).
-- v1 on Labwc: the adapter probe finds no Sway IPC, and
-  the tool returns the explicit unsupported error (exit
-  5). It never guesses an origin. No other Labwc claim
-  is made in v1, in code, docs, or release notes.
-- Handover notes for the other project (facts, not
-  work in this project): only a fullscreen window has
-  its origin at the output origin. A maximized window
-  fills the usable area, not the output. Panels with
-  exclusive zones and a server-side title bar move its
-  content origin (likely). A probe layer surface (zone 0,
-  all anchors) gives the usable area size; its position
-  and the title bar height stay unknown until measured.
-  Any Labwc mode needs a pre-click re-check of equal
-  strength, for example from foreign-toplevel state.
+- Mode choice: `$SWAYSOCK` set means Sway. Else
+  `LABWC_PID` non-empty or `XDG_CURRENT_DESKTOP`
+  containing `labwc` means labwc mode. Else the explicit
+  unsupported error (exit 2).
+- Labwc mode reads the activated window with
+  foreign-toplevel. It needs the window maximized or
+  fullscreen on exactly one output, and a title that no
+  other window has.
+- The AT-SPI frame is the one frame whose name equals the
+  title (ACTIVE frames preferred when several match).
+  Exactly one must remain, and its size must be within
+  2 px of the output logical size. The origin is the
+  output logical origin and the frame offset is 0. The
+  size check proves there is no title bar, shadow, or
+  exclusive zone.
+- The foreign-toplevel connection stays open for the run.
+  An event for the target, a new window, or an output
+  change cancels the run, also right before the click
+  (overlay `BeforeClick`).
+- Labwc runs its own key bindings under the overlay. The
+  overlay cancels on a new Ctrl, Alt, or Super press and
+  on any key press while one is held. Modifiers held at
+  open are a baseline. This guard also runs on Sway.
+- Limits: no non-maximized windows. Labwc may still move
+  or switch the window after the cancel.
 
 ## Spike plan
 
@@ -966,10 +968,10 @@ target, not a fact. The named spike measures it. A
 spike result that misses a target goes back to the
 maintainer.
 
-This project runs four spikes, in this order: A, B, C,
-E. Spike D (Labwc geometry) is TBD — owned by another
-project. The letter D stays reserved, so E keeps its
-name.
+This project runs four spikes in this order: A,
+B, C, E. Spike D (Labwc geometry) was not run: Labwc mode
+uses the output logical box and a size proof. The letter
+D stays reserved, so E keeps its name.
 
 One home per output: the verdict (works, works with
 limits, or dead) goes into
@@ -983,7 +985,7 @@ of [RESEARCH.md](RESEARCH.md).
 | B: AT-SPI over D-Bus | 5 days |
 | C: virtual pointer accuracy and activation | 3 days |
 | E: extents units and origin offsets | 3 days |
-| D: Labwc geometry | TBD — owned by another project |
+| D: Labwc geometry | not run; see "Labwc position" |
 
 ### Spike A: Go Wayland binding
 
@@ -1134,10 +1136,9 @@ code anyway.
 
 ### Spike D: Labwc geometry
 
-TBD — owned by another project. Not part of this
-project's spike plan, time boxes, or gates. The facts
-in "Labwc position" are handover notes for that
-project.
+Not run. Labwc mode needs no geometry spike: the output
+logical box is the origin, and the size check proves it
+(see "Labwc position").
 
 ## Test strategy and gates
 
@@ -1193,10 +1194,11 @@ Test data is synthetic only.
 - Lifecycle gate (release): logout and login, daemon
   killed, nested second Sway session, wrong `SWAYSOCK` in
   a request. Each gives a correct run or a named refusal.
-- Labwc gate: TBD — owned by another project. This
-  project runs no Labwc test. The fast gate has one unit
-  test: an adapter probe with no Sway IPC gives the
-  explicit unsupported error, no overlay, no click.
+- Labwc gate: unit tests for mode choice, refusals, and
+  the modifier guard. Live proof on HPE (labwc 0.20.2,
+  nested labwc room, Chromium in a container). The fast
+  gate also has one unit test: no Sway and no labwc gives
+  the unsupported error, no overlay, no click.
 - Privacy gate: log scan over sample runs proves no
   element name or text appears; cleanup tests cover
   success and failure; a test with a throwing store is
@@ -1294,7 +1296,7 @@ this index on any difference.
 |---|---|
 | [0001](adr/0001-go-single-binary-cli.md) | Go; one binary; Cobra + Carapace; warm daemon + thin trigger, socket and lock per Wayland display, in-process run when the daemon is down; exit codes; JSON config; plain `go build` plus Nix; structured logs; systemd user unit bound to `graphical-session.target` |
 | [0002](adr/0002-atspi-only-element-source.md) | AT-SPI over D-Bus is the only v1 element source; rectangles-only interface plus element re-check; window match by PID, frame size with a spike-data margin table, and name; parallel walk first, Collection where present, Cache only as a speed-up; empty result fails; JEV later |
-| [0003](adr/0003-sway-first-labwc-limited.md) | Sway mandatory via direct IPC plus a per-run event watch; `xdg_shell` only; compositor-neutral adapter seam; Labwc gets the unsupported error in v1, and Labwc restricted mode and spike D are TBD — owned by another project |
+| [0003](adr/0003-sway-first-labwc-limited.md) | Sway mandatory via direct IPC plus a per-run event watch; `xdg_shell` only; compositor-neutral adapter seam; Labwc has a restricted mode (maximized or fullscreen only); other compositors get the unsupported error (exit 2) |
 | [0004](adr/0004-overlay-keyboard-and-virtual-pointer-click.md) | One layer-shell overlay surface, zone -1; shortcuts inhibitor with escape binding and run deadline; landing check; hit test; grab before snapshot; active-group Latin keycode decoding; labels; full pre-click re-check; unbound virtual pointer, two-frame click after overlay close |
 | [0005](adr/0005-go-wayland-stack-spikes.md) | Go Wayland binding is spike-gated; coordinate chain with a measured per-toolkit frame offset and the layout-box offset; exit and kill criteria per spike; one home per spike output |
 
