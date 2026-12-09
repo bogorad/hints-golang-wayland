@@ -51,6 +51,12 @@ type Options struct {
 	TextColor       color.RGBA
 	BackgroundColor color.RGBA
 	TypedColor      color.RGBA
+
+	// BeforeClick runs after the label is complete and before the click. If it
+	// returns an error, the overlay sends no click and Run returns the error.
+	// The labwc path uses it to stop a click after the window changed. Sway
+	// leaves it nil.
+	BeforeClick func() error
 }
 
 // Result is the outcome: whether a click was sent and where.
@@ -192,6 +198,11 @@ func Run(ctx context.Context, outputName string, hs []Hint, opts Options) (Resul
 		chosen := a.chosen
 		a.mu.Unlock()
 		if chosen != nil {
+			if opts.BeforeClick != nil {
+				if err := opts.BeforeClick(); err != nil {
+					return Result{Clicked: false}, err
+				}
+			}
 			a.click(*chosen)
 			a.result = Result{Clicked: true, Point: *chosen}
 			// Flush and give the compositor time to deliver the injected
@@ -402,9 +413,11 @@ func (a *app) createSurface() error {
 	}
 
 	// The keyboard shortcuts inhibitor is optional: labwc does not offer it.
-	// With it the compositor sends shortcut keys to the overlay; without it the
-	// layer surface still holds an exclusive keyboard. Only a present global
-	// is used, so the behaviour on Sway is unchanged.
+	// With it the compositor sends shortcut keys to the overlay. Without it
+	// labwc still runs its own keybindings (A-Tab, A-F4, workspace keys) and
+	// sends no keyboard leave. On labwc the toplevel watch guards the run: a
+	// window change cancels the overlay, so a leaked keybinding cannot click a
+	// stale point. Only a present global is used; Sway is unchanged.
 	if a.ksi != nil {
 		inhib, err := a.ksi.InhibitShortcuts(surface, a.seat)
 		if err != nil {

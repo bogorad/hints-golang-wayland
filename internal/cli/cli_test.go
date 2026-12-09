@@ -191,15 +191,34 @@ func TestMissingExplicitConfigFails(t *testing.T) {
 
 func TestChooseMode(t *testing.T) {
 	tests := []struct {
+		name     string
 		swaySock string
+		labwcPID string
+		desktop  string
 		want     runMode
+		wantErr  bool
 	}{
-		{"", modeLabwc},
-		{"/run/user/1000/sway-ipc.sock", modeSway},
+		{name: "sway socket", swaySock: "/run/user/1000/sway-ipc.sock", want: modeSway},
+		{name: "sway wins over labwc", swaySock: "/x", labwcPID: "1234", desktop: "labwc", want: modeSway},
+		{name: "labwc pid", labwcPID: "1234", want: modeLabwc},
+		{name: "labwc desktop", desktop: "labwc", want: modeLabwc},
+		{name: "labwc in list", desktop: "ubuntu:Labwc:GNOME", want: modeLabwc},
+		{name: "unknown", want: modeUnknown, wantErr: true},
+		{name: "sway desktop only", desktop: "sway", want: modeUnknown, wantErr: true},
 	}
 	for _, tt := range tests {
-		if got := chooseMode(tt.swaySock); got != tt.want {
-			t.Fatalf("chooseMode(%q) = %v, want %v", tt.swaySock, got, tt.want)
+		got, err := chooseMode(tt.swaySock, tt.labwcPID, tt.desktop)
+		if tt.wantErr {
+			if err == nil {
+				t.Fatalf("%s: want error, got mode %v", tt.name, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tt.name, err)
+		}
+		if got != tt.want {
+			t.Fatalf("%s: mode = %v, want %v", tt.name, got, tt.want)
 		}
 	}
 }

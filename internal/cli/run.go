@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image/color"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -21,17 +23,39 @@ import (
 type runMode int
 
 const (
-	modeSway runMode = iota
+	modeUnknown runMode = iota
+	modeSway
 	modeLabwc
 )
 
-// chooseMode is the one place that decides the compositor path: Sway when
-// $SWAYSOCK is set, labwc otherwise. It is pure so it can be tested.
-func chooseMode(swaySock string) runMode {
+// errUnsupportedCompositor is the clear error for a compositor the tool does
+// not know.
+var errUnsupportedCompositor = errors.New("unsupported compositor: set SWAYSOCK for Sway, or run under labwc (LABWC_PID set, or XDG_CURRENT_DESKTOP contains labwc)")
+
+// chooseMode is the one place that decides the compositor path. Sway wins when
+// $SWAYSOCK is set. Else labwc is used when $LABWC_PID is set or
+// $XDG_CURRENT_DESKTOP is a colon-separated list that contains "labwc" (case
+// insensitive). Else it returns the unsupported-compositor error. It is pure
+// so it can be tested.
+func chooseMode(swaySock, labwcPID, currentDesktop string) (runMode, error) {
 	if swaySock != "" {
-		return modeSway
+		return modeSway, nil
 	}
-	return modeLabwc
+	if labwcPID != "" || desktopHasLabwc(currentDesktop) {
+		return modeLabwc, nil
+	}
+	return modeUnknown, errUnsupportedCompositor
+}
+
+// desktopHasLabwc reports whether a colon-separated XDG_CURRENT_DESKTOP list
+// has a "labwc" entry, ignoring case.
+func desktopHasLabwc(desktop string) bool {
+	for _, part := range strings.Split(desktop, ":") {
+		if strings.EqualFold(strings.TrimSpace(part), "labwc") {
+			return true
+		}
+	}
+	return false
 }
 
 // runHints performs one hints run with the resolved config and returns the
@@ -49,7 +73,11 @@ func runHints(cfg config.Config) int {
 	})
 	defer watchdog.Stop()
 
-	if chooseMode(os.Getenv("SWAYSOCK")) == modeSway {
+	mode, err := chooseMode(os.Getenv("SWAYSOCK"), os.Getenv("LABWC_PID"), os.Getenv("XDG_CURRENT_DESKTOP"))
+	if err != nil {
+		return fail(err)
+	}
+	if mode == modeSway {
 		return runSway(ctx, cfg)
 	}
 	return runLabwc(ctx, cfg)
@@ -125,6 +153,12 @@ func runLabwc(ctx context.Context, cfg config.Config) int {
 	if err := requireLabwc(top); err != nil {
 		return fail(err)
 	}
+	// The title must name one window among all foreign toplevels. The room's
+	// accessibility bus holds only this compositor's apps, so a unique title
+	// ties the frame to the window.
+	if top.TitleCount > 1 {
+		return fail(atspi.ErrAmbiguous)
+	}
 	out := top.Outputs[0]
 
 	addr, err := atspi.BusAddress(ctx)
@@ -148,16 +182,22 @@ func runLabwc(ctx context.Context, cfg config.Config) int {
 	}
 
 	return finishRun(ctx, cfg, runInput{
-		conn:    conn,
-		app:     app,
-		frame:   frame,
-		appID:   top.AppID,
-		winW:    out.W,
-		winH:    out.H,
-		origin:  hints.Point{X: out.X, Y: out.Y},
-		offset:  0,
-		output:  out.Name,
-		recheck: func() error { return sess.Recheck(ctx) },
+		conn:   conn,
+		app:    app,
+		frame:  frame,
+		appID:  top.AppID,
+		winW:   out.W,
+		winH:   out.H,
+		origin: hints.Point{X: out.X, Y: out.Y},
+		offset: 0,
+		output: out.Name,
+		base:   sess.Ctx(),
+		beforeClick: func() error {
+			if sess.Changed() {
+				return toplevel.ErrChanged
+			}
+			return nil
+		},
 	})
 }
 
@@ -187,7 +227,14 @@ type runInput struct {
 	origin  hints.Point
 	offset  int32
 	output  string
-	recheck func() error
+	recheck func() error // pre-overlay focus check (Sway)
+
+	// base is the parent of the overlay context (labwc watch context). A nil
+	// base uses ctx.
+	base context.Context
+	// beforeClick is the overlay before-click guard (labwc). A nil value leaves
+	// the Sway behaviour unchanged.
+	beforeClick func() error
 }
 
 // finishRun is the common tail: per-app rules, walk, labels, dump, focus
@@ -232,6 +279,7 @@ func finishRun(ctx context.Context, cfg config.Config, in runInput) int {
 		TextColor:       toRGBA(cfg.Text),
 		BackgroundColor: toRGBA(cfg.Background),
 		TypedColor:      toRGBA(cfg.Typed),
+		BeforeClick:     in.beforeClick,
 	}
 	// The AT-SPI work above can take seconds. If focus, workspace, or geometry
 	// changed meanwhile, the computed points are stale: stop, never click.
@@ -240,7 +288,11 @@ func finishRun(ctx context.Context, cfg config.Config, in runInput) int {
 			return fail(err)
 		}
 	}
-	runCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	base := ctx
+	if in.base != nil {
+		base = in.base
+	}
+	runCtx, cancel := context.WithTimeout(base, cfg.Timeout)
 	defer cancel()
 	res, err := overlay.Run(runCtx, in.output, hs, opts)
 	if err != nil {

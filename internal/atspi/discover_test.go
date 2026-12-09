@@ -94,6 +94,19 @@ func TestSelectTieIsAmbiguous(t *testing.T) {
 	}
 }
 
+// A unique name match must still pass the size check. A small "Doc" frame must
+// not win over a right-size "Other" frame.
+func TestSelectNameNeedsSize(t *testing.T) {
+	apps := []App{{PID: 42, Frames: []Frame{
+		{Ref: Ref{Name: "app", Path: dbus.ObjectPath("/doc")}, Name: "Doc", Ext: Extents{W: 400, H: 300}},
+		{Ref: Ref{Name: "app", Path: dbus.ObjectPath("/other")}, Name: "Other", Ext: Extents{W: 1200, H: 800}},
+	}}}
+	_, frame, err := Select(apps, 42, "Doc", 1200, 800)
+	if err != ErrAmbiguous {
+		t.Fatalf("err = %v (frame %q), want ErrAmbiguous", err, frame.Ref.Path)
+	}
+}
+
 func TestSelectNoPID(t *testing.T) {
 	const (
 		title = "Terminal"
@@ -160,6 +173,22 @@ func TestSelectNoPID(t *testing.T) {
 				active(title, outW, outH),
 			}}},
 			want: "/Terminal",
+		},
+		{
+			name: "one right size one wrong size none active",
+			apps: []App{{Frames: []Frame{
+				inactive("/exact", outW, outH),
+				inactive("/wrong", 800, 600),
+			}}},
+			wantErr: ErrAmbiguous,
+		},
+		{
+			name: "wrong size plus right size same name refuses",
+			apps: []App{{Frames: []Frame{
+				inactive("/wrong", 100, 100),
+				inactive("/exact", outW, outH),
+			}}},
+			wantErr: ErrAmbiguous,
 		},
 		{
 			name:   "no apps",

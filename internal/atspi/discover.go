@@ -198,10 +198,7 @@ func Select(apps []App, pid uint32, title string, winW, winH int32) (App, Frame,
 				named = append(named, m)
 			}
 		}
-		if len(named) == 1 {
-			return named[0].app, named[0].frame, nil
-		}
-		if len(named) > 1 {
+		if len(named) > 0 {
 			cands = named
 		}
 	}
@@ -240,54 +237,57 @@ func absInt32(v int32) int32 {
 const sizeTolerance = 2
 
 // SelectNoPID picks the frame of the focused labwc window without a PID.
-// labwc foreign-toplevel gives no position and no PID, so the match uses the
-// toplevel title and the output logical size. A candidate is a frame whose
-// name equals title and whose extents W and H are each within sizeTolerance
-// px of outW and outH.
+// labwc foreign-toplevel gives no position and no PID.
 //
-// Chromium on Wayland in labwc does not set the ACTIVE state on its frame, so
-// ACTIVE is not required. As in Select, when one or more candidates are
-// ACTIVE, only the ACTIVE ones stay. Exactly one candidate wins. No candidate
-// is an error that names the two causes (not maximized, or not on the
-// accessibility bus); it wraps ErrNotOnBus when no app reports any frame.
-// More than one candidate is ErrAmbiguous: never guess a window.
+// It first counts every frame on the bus whose name equals title, before any
+// size filter. Chromium on Wayland in labwc does not set ACTIVE on its frame,
+// so ACTIVE is not required. When more than one frame has that name, only the
+// ACTIVE ones stay if any are ACTIVE. If more than one remains, it is
+// ErrAmbiguous: never guess. The one remaining frame must then fill the output
+// (W and H each within sizeTolerance px of outW and outH); otherwise it is the
+// no-match error, and it never falls back to another frame.
+//
+// No name match is the no-match error too; it wraps ErrNotOnBus when no app
+// reports any frame.
 func SelectNoPID(apps []App, title string, outW, outH int32) (App, Frame, error) {
 	type match struct {
 		app   App
 		frame Frame
 	}
-	var cands []match
+	var named []match
 	anyFrame := false
 	for _, a := range apps {
 		for _, f := range a.Frames {
 			anyFrame = true
-			if f.Name != title {
-				continue
+			if f.Name == title {
+				named = append(named, match{a, f})
 			}
-			if absInt32(f.Ext.W-outW) > sizeTolerance || absInt32(f.Ext.H-outH) > sizeTolerance {
-				continue
-			}
-			cands = append(cands, match{a, f})
 		}
 	}
-	if len(cands) == 0 {
+	if len(named) == 0 {
 		if !anyFrame {
 			return App{}, Frame{}, fmt.Errorf("%w; maximize the window", ErrNotOnBus)
 		}
 		return App{}, Frame{}, errors.New("no frame matches the maximized window: maximize the window and start its app on the accessibility bus")
 	}
-	// Prefer the ACTIVE frame when the compositor set the state.
-	var act []match
-	for _, m := range cands {
-		if m.frame.Active {
-			act = append(act, m)
+	cands := named
+	if len(named) > 1 {
+		var act []match
+		for _, m := range named {
+			if m.frame.Active {
+				act = append(act, m)
+			}
 		}
-	}
-	if len(act) > 0 {
-		cands = act
+		if len(act) > 0 {
+			cands = act
+		}
 	}
 	if len(cands) > 1 {
 		return App{}, Frame{}, ErrAmbiguous
+	}
+	f := cands[0].frame
+	if absInt32(f.Ext.W-outW) > sizeTolerance || absInt32(f.Ext.H-outH) > sizeTolerance {
+		return App{}, Frame{}, errors.New("no frame matches the maximized window: maximize the window and start its app on the accessibility bus")
 	}
 	return cands[0].app, cands[0].frame, nil
 }
