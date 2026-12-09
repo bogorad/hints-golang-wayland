@@ -3,6 +3,7 @@ package atspi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -60,19 +61,7 @@ const AppRootTimeout = time.Second
 // accessibility bus, keeps those owned by pid, and reads each app root
 // directly. Registry entries for pid are added too. One app per bus name.
 func DiscoverPID(ctx context.Context, conn *Conn, pid uint32) ([]App, error) {
-	names := map[string]bool{}
-	if all, err := conn.ListNames(ctx); err == nil {
-		for _, n := range all {
-			if strings.HasPrefix(n, ":") {
-				names[n] = true
-			}
-		}
-	}
-	if desk, err := conn.DesktopApps(ctx); err == nil {
-		for _, a := range desk {
-			names[a.Name] = true
-		}
-	}
+	names := connectionNames(ctx, conn)
 	if len(names) == 0 {
 		return nil, errors.New("accessibility bus: no connections found")
 	}
@@ -88,6 +77,47 @@ func DiscoverPID(ctx context.Context, conn *Conn, pid uint32) ([]App, error) {
 		out = append(out, info)
 	}
 	return out, nil
+}
+
+// DiscoverAll reads every application on the accessibility bus, without a PID
+// filter. labwc has no window PID (foreign-toplevel gives none), so the labwc
+// path cannot filter by process. It lists every connection, like DiscoverPID,
+// and reads each app root directly. One app per bus name.
+func DiscoverAll(ctx context.Context, conn *Conn) ([]App, error) {
+	names := connectionNames(ctx, conn)
+	if len(names) == 0 {
+		return nil, errors.New("accessibility bus: no connections found")
+	}
+	slow := &Conn{c: conn.c, perCall: AppRootTimeout}
+	var out []App
+	for n := range names {
+		info := appInfo(ctx, slow, Ref{Name: n, Path: PathAppRoot})
+		if p, err := conn.PID(ctx, n); err == nil {
+			info.PID = p
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+// connectionNames lists every name to inspect on the accessibility bus: the
+// unique ":1.N" connections plus the app names from the desktop root. The
+// registry list alone is not trusted (see DiscoverPID).
+func connectionNames(ctx context.Context, conn *Conn) map[string]bool {
+	names := map[string]bool{}
+	if all, err := conn.ListNames(ctx); err == nil {
+		for _, n := range all {
+			if strings.HasPrefix(n, ":") {
+				names[n] = true
+			}
+		}
+	}
+	if desk, err := conn.DesktopApps(ctx); err == nil {
+		for _, a := range desk {
+			names[a.Name] = true
+		}
+	}
+	return names
 }
 
 // appInfo reads toolkit data and the top-level frames of one app root.
@@ -202,4 +232,51 @@ func absInt32(v int32) int32 {
 		return -v
 	}
 	return v
+}
+
+// sizeTolerance is the per-axis pixel slack allowed when matching an AT-SPI
+// frame to the output's logical size on labwc. A maximized frame fills its
+// output, so the match must be within 2 px each way.
+const sizeTolerance = 2
+
+// SelectNoPID picks the frame of the focused labwc window without a PID.
+// labwc foreign-toplevel gives no position and no PID, so the match uses the
+// toplevel title, the ACTIVE state, and the output logical size. A candidate is
+// a frame that is ACTIVE, whose name equals title, and whose extents W and H
+// are each within sizeTolerance px of outW and outH.
+//
+// Exactly one candidate wins. No candidate is an error that names the two
+// causes (not maximized, or not on the accessibility bus); it wraps
+// ErrNotOnBus when no app reports any frame. More than one candidate is
+// ErrAmbiguous: never guess a window.
+func SelectNoPID(apps []App, title string, outW, outH int32) (App, Frame, error) {
+	type match struct {
+		app   App
+		frame Frame
+	}
+	var cands []match
+	anyFrame := false
+	for _, a := range apps {
+		for _, f := range a.Frames {
+			anyFrame = true
+			if !f.Active || f.Name != title {
+				continue
+			}
+			if absInt32(f.Ext.W-outW) > sizeTolerance || absInt32(f.Ext.H-outH) > sizeTolerance {
+				continue
+			}
+			cands = append(cands, match{a, f})
+		}
+	}
+	switch len(cands) {
+	case 1:
+		return cands[0].app, cands[0].frame, nil
+	case 0:
+		if !anyFrame {
+			return App{}, Frame{}, fmt.Errorf("%w; maximize the window", ErrNotOnBus)
+		}
+		return App{}, Frame{}, errors.New("no frame matches the maximized window: maximize the window and start its app on the accessibility bus")
+	default:
+		return App{}, Frame{}, ErrAmbiguous
+	}
 }

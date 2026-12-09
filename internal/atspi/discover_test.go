@@ -1,6 +1,11 @@
 package atspi
 
-import "testing"
+import (
+	"errors"
+	"testing"
+
+	"github.com/godbus/dbus/v5"
+)
 
 func TestSelectBySize(t *testing.T) {
 	apps := []App{{PID: 42, Frames: []Frame{
@@ -86,5 +91,79 @@ func TestSelectTieIsAmbiguous(t *testing.T) {
 	}}}
 	if _, _, err := Select(apps, 42, "Home", 800, 600); err != ErrAmbiguous {
 		t.Fatalf("err = %v, want ErrAmbiguous", err)
+	}
+}
+
+func TestSelectNoPID(t *testing.T) {
+	const (
+		title = "Terminal"
+		outW  = int32(1920)
+		outH  = int32(1080)
+	)
+	active := func(name string, w, h int32) Frame {
+		return Frame{Ref: Ref{Name: "app", Path: dbus.ObjectPath("/" + name)}, Name: name, Ext: Extents{W: w, H: h}, Active: true}
+	}
+	tests := []struct {
+		name    string
+		apps    []App
+		wantErr error
+		someErr bool
+		notBus  bool
+		want    string // frame path on success
+	}{
+		{
+			name: "one match",
+			apps: []App{{Frames: []Frame{
+				{Ref: Ref{Name: "app", Path: "/other"}, Name: "Other", Ext: Extents{W: outW, H: outH}, Active: true},
+				active(title, outW, outH),
+			}}},
+			want: "/Terminal",
+		},
+		{
+			name:    "size not maximized",
+			apps:    []App{{Frames: []Frame{active(title, 800, 600)}}},
+			someErr: true,
+		},
+		{
+			name:    "title mismatch",
+			apps:    []App{{Frames: []Frame{active("Other", outW, outH)}}},
+			someErr: true,
+		},
+		{
+			name: "two active matches",
+			apps: []App{{Frames: []Frame{
+				active(title, outW, outH),
+				active(title, outW, outH),
+			}}},
+			wantErr: ErrAmbiguous,
+		},
+		{
+			name:   "no apps",
+			apps:   nil,
+			notBus: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, frame, err := SelectNoPID(tt.apps, title, outW, outH)
+			if tt.wantErr != nil || tt.someErr || tt.notBus {
+				if err == nil {
+					t.Fatalf("got frame %q, want error", frame.Ref.Path)
+				}
+				if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tt.wantErr)
+				}
+				if tt.notBus && !errors.Is(err, ErrNotOnBus) {
+					t.Fatalf("err = %v, want wrap of ErrNotOnBus", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SelectNoPID: %v", err)
+			}
+			if string(frame.Ref.Path) != tt.want {
+				t.Fatalf("picked %q, want %q", frame.Ref.Path, tt.want)
+			}
+		})
 	}
 }

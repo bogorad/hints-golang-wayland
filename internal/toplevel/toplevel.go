@@ -1,0 +1,326 @@
+// Package toplevel reads the activated window from a wlroots-style compositor
+// (labwc) over zwlr_foreign_toplevel_manager_v1. labwc has no IPC, so the
+// tool takes the focused window title, app_id, state, and output from this
+// protocol. Foreign-toplevel gives no window position and no PID, so this
+// package never guesses an origin: the caller must prove the window fills one
+// output.
+package toplevel
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/vcaesar/go-wayland/client"
+	xdg_output "github.com/vcaesar/go-wayland/unstable/xdg-output-v1"
+	wlr_toplevel "github.com/vcaesar/go-wayland/wlr/foreign-toplevel-management-v1"
+)
+
+// Sentinel errors for the activated-toplevel lookup.
+var (
+	// ErrUnsupported means the compositor has no foreign-toplevel manager.
+	ErrUnsupported = errors.New("unsupported compositor: no zwlr_foreign_toplevel_manager_v1")
+	// ErrNoActivated means no toplevel is currently activated.
+	ErrNoActivated = errors.New("no activated toplevel")
+	// ErrMultipleActivated means more than one toplevel is activated.
+	ErrMultipleActivated = errors.New("more than one activated toplevel")
+)
+
+// readTimeout bounds one Read call. A roundtrip has no deadline of its own, so
+// a compositor that stops answering must not hang the tool. This stays well
+// inside the caller's watchdog budget.
+const readTimeout = 3 * time.Second
+
+// outputRounds is the most roundtrips the reader does while it waits for the
+// toplevel done events and the xdg-output geometry.
+const outputRounds = 10
+
+// Output is one output the toplevel entered, with its xdg-output data.
+type Output struct {
+	Name string // xdg-output name, e.g. "WL-1"
+	X, Y int32  // logical position
+	W, H int32  // logical size
+}
+
+// Toplevel is one activated window as the compositor reports it.
+type Toplevel struct {
+	ID         uint32 // stable identity for one run (the proxy ID)
+	Title      string
+	AppID      string
+	Maximized  bool
+	Fullscreen bool
+	Activated  bool
+	Outputs    []Output
+}
+
+// Read opens its own Wayland connection (WAYLAND_DISPLAY), reads every
+// toplevel, and returns the single activated one. It closes the connection
+// before it returns. It fails when no foreign-toplevel global is present, when
+// no toplevel is activated, or when more than one is activated.
+func Read(ctx context.Context) (*Toplevel, error) {
+	display, err := client.Connect("")
+	if err != nil {
+		return nil, fmt.Errorf("toplevel: connect: %w", err)
+	}
+	r := &reader{
+		display: display,
+		outputs: map[uint32]*outputInfo{},
+	}
+
+	type result struct {
+		top *Toplevel
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		top, err := r.run()
+		ch <- result{top, err}
+	}()
+
+	timer := time.NewTimer(readTimeout)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		_ = display.Context().Close()
+		return res.top, res.err
+	case <-ctx.Done():
+		_ = display.Context().Close()
+		<-ch
+		return nil, ctx.Err()
+	case <-timer.C:
+		_ = display.Context().Close()
+		<-ch
+		return nil, fmt.Errorf("toplevel: timeout reading compositor state")
+	}
+}
+
+type outputInfo struct {
+	wl     *client.Output
+	xo     *xdg_output.Output
+	name   string
+	x, y   int32
+	w, h   int32
+	loaded bool
+}
+
+type topInfo struct {
+	id         uint32
+	title      string
+	appID      string
+	maximized  bool
+	fullscreen bool
+	activated  bool
+	outputIDs  []uint32
+	done       bool
+}
+
+type reader struct {
+	display *client.Display
+	mgr     *wlr_toplevel.ForeignToplevelManager
+	xdgMgr  *xdg_output.OutputManager
+	outputs map[uint32]*outputInfo
+	tops    []*topInfo
+
+	// The manager global is bound after the wl_output globals so that its
+	// output_enter events can reference outputs this client already bound.
+	mgrGlobal  uint32
+	mgrIface   string
+	mgrVersion uint32
+}
+
+func (r *reader) run() (*Toplevel, error) {
+	d := r.display
+	c := d.Context()
+	var runErr error
+	d.SetErrorHandler(func(e client.DisplayErrorEvent) {
+		runErr = fmt.Errorf("toplevel: display error: %s", e.Message)
+	})
+
+	registry, err := d.GetRegistry()
+	if err != nil {
+		return nil, fmt.Errorf("toplevel: get registry: %w", err)
+	}
+	registry.SetGlobalHandler(func(e client.RegistryGlobalEvent) {
+		bind := func(dst client.Proxy) {
+			if err := registry.Bind(e.Name, e.Interface, e.Version, dst); err != nil {
+				runErr = fmt.Errorf("toplevel: bind %s: %w", e.Interface, err)
+			}
+		}
+		switch e.Interface {
+		case wlr_toplevel.ForeignToplevelManagerInterfaceName:
+			r.mgrGlobal, r.mgrIface, r.mgrVersion = e.Name, e.Interface, e.Version
+		case xdg_output.OutputManagerInterfaceName:
+			r.xdgMgr = xdg_output.NewOutputManager(c)
+			bind(r.xdgMgr)
+		case client.OutputInterfaceName:
+			out := client.NewOutput(c)
+			bind(out)
+			r.outputs[out.ID()] = &outputInfo{wl: out}
+		}
+	})
+
+	if err := d.Roundtrip(); err != nil {
+		if runErr != nil {
+			return nil, runErr
+		}
+		return nil, fmt.Errorf("toplevel: registry roundtrip: %w", err)
+	}
+	if runErr != nil {
+		return nil, runErr
+	}
+	if r.mgrIface == "" {
+		return nil, ErrUnsupported
+	}
+	// All wl_output globals are bound now (the first roundtrip finished), so
+	// binding the manager here lets the compositor attach output_enter events
+	// to those outputs.
+	r.mgr = wlr_toplevel.NewForeignToplevelManager(c)
+	r.mgr.SetToplevelHandler(r.onToplevel)
+	if err := registry.Bind(r.mgrGlobal, r.mgrIface, r.mgrVersion, r.mgr); err != nil {
+		return nil, fmt.Errorf("toplevel: bind manager: %w", err)
+	}
+	if r.xdgMgr != nil {
+		for _, o := range r.outputs {
+			r.setupXdgOutput(o)
+		}
+	}
+
+	// Loop roundtrips until the toplevel done events and the xdg-output data
+	// have all arrived and no new toplevel appeared. Two stable rounds in a
+	// row avoid a race with events that trail the first roundtrip.
+	stable := 0
+	for i := 0; i < outputRounds; i++ {
+		before := len(r.tops)
+		if err := d.Roundtrip(); err != nil {
+			if runErr != nil {
+				return nil, runErr
+			}
+			return nil, fmt.Errorf("toplevel: roundtrip: %w", err)
+		}
+		if runErr != nil {
+			return nil, runErr
+		}
+		if len(r.tops) == before && r.allDone() && r.allOutputsLoaded() {
+			stable++
+			if stable >= 2 {
+				break
+			}
+		} else {
+			stable = 0
+		}
+	}
+
+	return r.activated()
+}
+
+func (r *reader) onToplevel(e wlr_toplevel.ForeignToplevelManagerToplevelEvent) {
+	h := e.Toplevel
+	if h == nil {
+		return
+	}
+	t := &topInfo{id: h.ID()}
+	r.tops = append(r.tops, t)
+
+	h.SetTitleHandler(func(e wlr_toplevel.ForeignToplevelHandleTitleEvent) { t.title = e.Title })
+	h.SetAppIdHandler(func(e wlr_toplevel.ForeignToplevelHandleAppIdEvent) { t.appID = e.AppId })
+	h.SetOutputEnterHandler(func(e wlr_toplevel.ForeignToplevelHandleOutputEnterEvent) {
+		if e.Output != nil {
+			t.outputIDs = append(t.outputIDs, e.Output.ID())
+		}
+	})
+	h.SetOutputLeaveHandler(func(e wlr_toplevel.ForeignToplevelHandleOutputLeaveEvent) {
+		if e.Output == nil {
+			return
+		}
+		id := e.Output.ID()
+		for i, v := range t.outputIDs {
+			if v == id {
+				t.outputIDs = append(t.outputIDs[:i], t.outputIDs[i+1:]...)
+				break
+			}
+		}
+	})
+	h.SetStateHandler(func(e wlr_toplevel.ForeignToplevelHandleStateEvent) { t.setState(e.State) })
+	h.SetDoneHandler(func(wlr_toplevel.ForeignToplevelHandleDoneEvent) { t.done = true })
+}
+
+func (t *topInfo) setState(b []byte) {
+	t.maximized, t.fullscreen, t.activated = false, false, false
+	for i := 0; i+4 <= len(b); i += 4 {
+		switch wlr_toplevel.ForeignToplevelHandleState(binary.LittleEndian.Uint32(b[i : i+4])) {
+		case wlr_toplevel.ForeignToplevelHandleStateMaximized:
+			t.maximized = true
+		case wlr_toplevel.ForeignToplevelHandleStateFullscreen:
+			t.fullscreen = true
+		case wlr_toplevel.ForeignToplevelHandleStateActivated:
+			t.activated = true
+		}
+	}
+}
+
+func (r *reader) setupXdgOutput(o *outputInfo) {
+	xo, err := r.xdgMgr.GetXdgOutput(o.wl)
+	if err != nil {
+		return
+	}
+	o.xo = xo
+	xo.SetNameHandler(func(e xdg_output.OutputNameEvent) { o.name = e.Name })
+	xo.SetLogicalPositionHandler(func(e xdg_output.OutputLogicalPositionEvent) { o.x, o.y = e.X, e.Y })
+	xo.SetLogicalSizeHandler(func(e xdg_output.OutputLogicalSizeEvent) {
+		o.w, o.h = e.Width, e.Height
+		o.loaded = true
+	})
+}
+
+func (r *reader) allDone() bool {
+	for _, t := range r.tops {
+		if !t.done {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *reader) allOutputsLoaded() bool {
+	for _, o := range r.outputs {
+		if !o.loaded {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *reader) activated() (*Toplevel, error) {
+	var acts []*topInfo
+	for _, t := range r.tops {
+		if t.activated {
+			acts = append(acts, t)
+		}
+	}
+	switch len(acts) {
+	case 0:
+		return nil, ErrNoActivated
+	case 1:
+	default:
+		return nil, ErrMultipleActivated
+	}
+	t := acts[0]
+	out := &Toplevel{
+		ID:         t.id,
+		Title:      t.title,
+		AppID:      t.appID,
+		Maximized:  t.maximized,
+		Fullscreen: t.fullscreen,
+		Activated:  t.activated,
+	}
+	for _, id := range t.outputIDs {
+		o := r.outputs[id]
+		if o == nil {
+			continue
+		}
+		out.Outputs = append(out.Outputs, Output{Name: o.name, X: o.x, Y: o.y, W: o.w, H: o.h})
+	}
+	return out, nil
+}

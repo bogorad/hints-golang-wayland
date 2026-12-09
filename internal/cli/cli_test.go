@@ -188,3 +188,18 @@ func TestMissingExplicitConfigFails(t *testing.T) {
 		t.Fatal("missing --config file: expected error")
 	}
 }
+
+func TestChooseMode(t *testing.T) {
+	tests := []struct {
+		swaySock string
+		want     runMode
+	}{
+		{"", modeLabwc},
+		{"/run/user/1000/sway-ipc.sock", modeSway},
+	}
+	for _, tt := range tests {
+		if got := chooseMode(tt.swaySock); got != tt.want {
+			t.Fatalf("chooseMode(%q) = %v, want %v", tt.swaySock, got, tt.want)
+		}
+	}
+}

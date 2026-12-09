@@ -273,7 +273,7 @@ func (a *app) setup() error {
 	}
 
 	if a.compositor == nil || a.shm == nil || a.seat == nil || a.layerShell == nil ||
-		a.ksi == nil || a.vpMgr == nil || a.xdgMgr == nil || len(a.outputs) == 0 {
+		a.vpMgr == nil || a.xdgMgr == nil || len(a.outputs) == 0 {
 		return errors.New("overlay: a required Wayland global is missing")
 	}
 
@@ -401,11 +401,17 @@ func (a *app) createSurface() error {
 		return fmt.Errorf("overlay: set size: %w", err)
 	}
 
-	inhib, err := a.ksi.InhibitShortcuts(surface, a.seat)
-	if err != nil {
-		return fmt.Errorf("overlay: inhibit shortcuts: %w", err)
+	// The keyboard shortcuts inhibitor is optional: labwc does not offer it.
+	// With it the compositor sends shortcut keys to the overlay; without it the
+	// layer surface still holds an exclusive keyboard. Only a present global
+	// is used, so the behaviour on Sway is unchanged.
+	if a.ksi != nil {
+		inhib, err := a.ksi.InhibitShortcuts(surface, a.seat)
+		if err != nil {
+			return fmt.Errorf("overlay: inhibit shortcuts: %w", err)
+		}
+		a.inhibitor = inhib
 	}
-	a.inhibitor = inhib
 
 	if err := surface.Commit(); err != nil {
 		return fmt.Errorf("overlay: initial commit: %w", err)
