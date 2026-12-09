@@ -241,14 +241,16 @@ const sizeTolerance = 2
 
 // SelectNoPID picks the frame of the focused labwc window without a PID.
 // labwc foreign-toplevel gives no position and no PID, so the match uses the
-// toplevel title, the ACTIVE state, and the output logical size. A candidate is
-// a frame that is ACTIVE, whose name equals title, and whose extents W and H
-// are each within sizeTolerance px of outW and outH.
+// toplevel title and the output logical size. A candidate is a frame whose
+// name equals title and whose extents W and H are each within sizeTolerance
+// px of outW and outH.
 //
-// Exactly one candidate wins. No candidate is an error that names the two
-// causes (not maximized, or not on the accessibility bus); it wraps
-// ErrNotOnBus when no app reports any frame. More than one candidate is
-// ErrAmbiguous: never guess a window.
+// Chromium on Wayland in labwc does not set the ACTIVE state on its frame, so
+// ACTIVE is not required. As in Select, when one or more candidates are
+// ACTIVE, only the ACTIVE ones stay. Exactly one candidate wins. No candidate
+// is an error that names the two causes (not maximized, or not on the
+// accessibility bus); it wraps ErrNotOnBus when no app reports any frame.
+// More than one candidate is ErrAmbiguous: never guess a window.
 func SelectNoPID(apps []App, title string, outW, outH int32) (App, Frame, error) {
 	type match struct {
 		app   App
@@ -259,7 +261,7 @@ func SelectNoPID(apps []App, title string, outW, outH int32) (App, Frame, error)
 	for _, a := range apps {
 		for _, f := range a.Frames {
 			anyFrame = true
-			if !f.Active || f.Name != title {
+			if f.Name != title {
 				continue
 			}
 			if absInt32(f.Ext.W-outW) > sizeTolerance || absInt32(f.Ext.H-outH) > sizeTolerance {
@@ -268,15 +270,24 @@ func SelectNoPID(apps []App, title string, outW, outH int32) (App, Frame, error)
 			cands = append(cands, match{a, f})
 		}
 	}
-	switch len(cands) {
-	case 1:
-		return cands[0].app, cands[0].frame, nil
-	case 0:
+	if len(cands) == 0 {
 		if !anyFrame {
 			return App{}, Frame{}, fmt.Errorf("%w; maximize the window", ErrNotOnBus)
 		}
 		return App{}, Frame{}, errors.New("no frame matches the maximized window: maximize the window and start its app on the accessibility bus")
-	default:
+	}
+	// Prefer the ACTIVE frame when the compositor set the state.
+	var act []match
+	for _, m := range cands {
+		if m.frame.Active {
+			act = append(act, m)
+		}
+	}
+	if len(act) > 0 {
+		cands = act
+	}
+	if len(cands) > 1 {
 		return App{}, Frame{}, ErrAmbiguous
 	}
+	return cands[0].app, cands[0].frame, nil
 }

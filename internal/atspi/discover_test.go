@@ -103,6 +103,9 @@ func TestSelectNoPID(t *testing.T) {
 	active := func(name string, w, h int32) Frame {
 		return Frame{Ref: Ref{Name: "app", Path: dbus.ObjectPath("/" + name)}, Name: name, Ext: Extents{W: w, H: h}, Active: true}
 	}
+	inactive := func(path string, w, h int32) Frame {
+		return Frame{Ref: Ref{Name: "app", Path: dbus.ObjectPath(path)}, Name: title, Ext: Extents{W: w, H: h}}
+	}
 	tests := []struct {
 		name    string
 		apps    []App
@@ -136,6 +139,27 @@ func TestSelectNoPID(t *testing.T) {
 				active(title, outW, outH),
 			}}},
 			wantErr: ErrAmbiguous,
+		},
+		{
+			name: "not active one match",
+			apps: []App{{Frames: []Frame{inactive("/only", outW, outH)}}},
+			want: "/only",
+		},
+		{
+			name: "not active two matches",
+			apps: []App{{Frames: []Frame{
+				inactive("/a", outW, outH),
+				inactive("/b", outW, outH),
+			}}},
+			wantErr: ErrAmbiguous,
+		},
+		{
+			name: "active beats not active",
+			apps: []App{{Frames: []Frame{
+				inactive("/inactive", outW, outH),
+				active(title, outW, outH),
+			}}},
+			want: "/Terminal",
 		},
 		{
 			name:   "no apps",
